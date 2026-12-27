@@ -75,3 +75,216 @@ graph TD
     Q --> A
     A --> R[Отчёт ученика: QR + SHA-256]
     R --> S[Режим учителя: проверка подписи + отметка]
+
+
+## 4. Модель данных (ER)
+
+5 таблиц SQLite. `StudentReportDto` — контракт QR (не таблица).
+
+```mermaid
+erDiagram
+    PLANT_TEMPLATE ||--o{ DAILY_CONTENT : "1..7 дней"
+    PLANT_TEMPLATE ||--|| USER_COLLECTION_SLOT : "ячейка оранжереи"
+    PLANT_TEMPLATE ||--o{ ACTIVE_PLANT_SESSION : "до 3 активных"
+    ACTIVE_PLANT_SESSION ||--o{ STRESS_LOG : "журнал ошибок"
+
+    PLANT_TEMPLATE {
+        int Id PK "1..7"
+        string Name
+        string LatinName
+        string BiomeName
+        string EcoGroup
+        string IntroDescription
+        string AdaptationsText
+        string HomeCareHint
+        int RequiredSoilId "верный субстрат"
+        double StartWater
+        int IdealWaterMin
+        int IdealWaterMax
+        double WaterDecayPerDay
+        int IdealTempMin
+        int IdealTempMax
+        int IdealLightLevel "1 тень 2 рассеянный 3 солнце"
+        double DroughtPenalty
+        double OverwaterPenalty
+        bool IsCarnivorous
+    }
+    DAILY_CONTENT {
+        int Id PK
+        int PlantTemplateId FK
+        int DayNumber "1..7"
+        string SituationText
+        string RequiredActionCode "WATER MIST FEED PRUNE CLEAN"
+        string FeedOptionsJson
+        string BonusFactTitle
+        string BonusFactText
+        string SpriteLayerPath
+    }
+    ACTIVE_PLANT_SESSION {
+        int Id PK
+        int SlotIndex "1..3"
+        int PlantTemplateId FK
+        string PlantName "кэш для UI"
+        int Health "0..100"
+        double CurrentWater
+        int CurrentTemp
+        int CurrentLight
+        datetime StartTimeUtc
+        datetime LastUpdatedUtc
+        double TotalGameDaysPassed "0.0..7.0"
+        int CompletedDaysMask "битовая маска"
+        int ReadBonusesCount "0..7"
+    }
+    STRESS_LOG {
+        int Id PK
+        int SessionId FK
+        int PlantTemplateId FK
+        int GameDay "1..7"
+        string ReasonText
+        int HealthPenalty
+    }
+    USER_COLLECTION_SLOT {
+        int PlantTemplateId PK "связь 1:1"
+        string PlantName
+        string BiomeName
+        bool IsUnlocked
+        bool IsDead "чёрная рамка"
+        int BestHealth
+        int ReadBonusesCount
+        string LastStressSummary
+        datetime UnlockedDate
+    }
+
+
+## 5. Спецификация контента: 7 биомов
+
+Нормативы и штрафы (значения из справочника `PlantTemplate`):
+
+| ID | Растение | Биом | Экогруппа | Влажность норма | Темп. норма | Свет | Засуха %/д | Перелив %/д |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Эхинокактус Грузони | Пустыня | Суккулент-ксерофит | 10–30% | 24–32°C | Яркое солнце | 5 | **20** |
+| 2 | Нефролепис возвышенный | Влажный троп. лес | Теневыносливый гигрофит | 60–80% | 18–24°C | Рассеянный | **18** | 10 |
+| 3 | Элодея канадская | Пресноводный водоём | Гидрофит | 90–100% | 16–22°C | Рассеянный | **25** | 0 |
+| 4 | Тилландсия ионанта | Кроны деревьев | Эпифит | 45–65% | 20–28°C | Рассеянный | 18 | 15 |
+| 5 | Венерина мухоловка | Торфяные болота | Насекомоядное | 75–95% | 20–28°C | Яркое солнце | **22** | 0 |
+| 6 | Пассифлора голубая | Ярус лиан | Вьющаяся лиана | 60–80% | 20–26°C | Яркое солнце | 16 | 12 |
+| 7 | Фикус каучуконосный | Субтропики | Мезофит | 45–65% | 18–25°C | Рассеянный | 12 | 16 |
+
+**Ключевая педагогическая фишка:** штрафы асимметричны и отражают биологию — кактус гибнет от перелива (20), а болотное растение от засухи (22–25). Элодея и мухоловка не страдают от перелива (0) — они *должны* быть в воде. Это учит не «лей больше», а «знай среду».
+
+---
+
+## 6. Бизнес-правила и формулы
+
+**Пересчёт при входе (офлайн-время X2):**
+
+    gameDaysDelta = (realHours * 2.0) / 24
+    // но не больше 7.0 - TotalGameDaysPassed
+    water -= WaterDecayPerDay * gameDaysDelta
+
+**Начисление штрафов за день** (запись в `StressLog` при `penalty >= 3.0`):
+
+- `water < IdealWaterMin` → `DroughtPenalty * delta`
+- `water > IdealWaterMax` → `OverwaterPenalty * delta`
+- `temp` вне `[min,max]` → `10 * delta`
+- `light != Ideal` → `12 * delta`
+- `health = clamp(health - Σштрафов, 0, 100)`
+
+**Условия гибели:**
+
+- `health <= 0` → смерть;
+- `(now - LastUpdatedUtc) > 72ч` → смерть от neglect (перманентная).
+
+**Подкормка (День 2):** верно `+5` (обычное) / `+10` (хищное); неверно `-15` / `-20`.
+
+**Бонус теории:** `+5` здоровья, один раз в день (битовая маска), `ReadBonusesCount++`.
+
+**Рекомендуемая отметка учителю** (по `UserCollectionSlot`):
+
+| Условие | Отметка |
+|---|---|
+| < 2 видов | 0 (не зачтено) |
+| ≥4 видов, avg ≥85, бонусов ≥10 | 5 |
+| ≥3 видов, avg ≥70 | 4 |
+| ≥2 видов, avg ≥50 | 3 |
+
+---
+
+## 7. Система званий
+
+| Выращено | Звание |
+|---|---|
+| 0 | Наблюдатель природы |
+| 1 | Новичок-флорист |
+| 2 | Юный натуралист |
+| 3 | Исследователь биомов |
+| 4 | Знаток адаптаций |
+| 5 | Хранитель оранжереи |
+| 6 | Мастер ботаники |
+| 7 | Эксперт экосистем (Магистр BioKeeper) |
+
+---
+
+## 8. Модуль «Учитель» (QR + SHA-256)
+
+Связка **учитель ↔ ученик** без бэкенда и без интернета на проверке:
+
+1. Ученик формирует `StudentReportDto` (ФИО, класс, звание, список видов, топ-ошибки, рекомендуемая отметка).
+2. `ReportSecurityService` собирает payload и считает подпись `SHA-256(payload + salt)`, берёт первые 8 символов → поле `sig`.
+3. QR-код (или текстовый код для копирования) показывает учителю.
+4. Учитель в режиме проверки (PIN `2026`) вставляет строку → сервис **пересчитывает хэш** и сверяет:
+   - совпало → «подпись подлинная»;
+   - не совпало → «⚠️ данные изменены вручную» (защита от подделки оценки).
+
+**Формат payload (JSON, короткие ключи для компактности QR):**
+
+    {
+      "v": 1, "st": "Иванов Иван", "cl": "7А", "dt": "27.12.2026 14:30",
+      "rk": "Исследователь биомов", "gr": 4,
+      "pl": [{"id":1,"h":92,"b":6}, {"id":3,"h":88,"b":5}, {"id":5,"h":95,"b":7}],
+      "err": ["День 3: перелив +15%"],
+      "sig": "A1B2C3D4"
+    }
+
+**Строка подписи:** `v|st|cl|gr|id:health:bonuses;...|salt`.
+
+> Соль `ReportSecretSalt` в проде выносится из клиента; в учебной сборке — в `Constants`.
+
+---
+
+## 9. Архитектура
+
+    BioKeeper7/
+    ├── Helpers/        Constants.cs, PlantAnimationHelper.cs
+    ├── Models/         PlantTemplate, DailyContent, ActivePlantSession,
+    │                   StressLog, UserCollectionSlot, StudentReportDto
+    ├── Services/       DatabaseService, PlantSimulationService,
+    │                   RankAndGradingService, ReportSecurityService
+    ├── ViewModels/     Main, PlantSelection, PlantCare,
+    │                   PlantPassport, StudentReport, TeacherMode
+    └── Views/          MainPage, PlantSelectionPage, PlantCarePage,
+                        PlantPassportPage, StudentReportPage, TeacherModePage
+
+**Паттерны:** MVVM (CommunityToolkit.Mvvm), DI через `MauiProgram`, навигация через `AppShell Routing`. Экраны не знают про БД напрямую — только через сервисы.
+
+---
+
+## 10. Статус разработки
+
+| Срез | Содержание | Статус |
+|---|---|---|
+| **А — каркас** | Constants + 5 моделей + DatabaseService + MainViewModel + Оранжерея | 🟡 в разработке (код откроется после стабилизации сборки) |
+| **Б — посадка и уход** | PlantSimulationService (X2, штрафы, neglect) + экраны 2–4 | 🔜 в плане |
+| **В — финал и учитель** | Паспорт + RankAndGrading + QR/SHA-256 + режим учителя | 🔜 в плане |
+
+> Код-слой публикуется отдельными коммитами по срезам после того, как срез компилируется и запускается на эмуляторе. README — аналитический артефакт и доступен сразу.
+
+---
+
+## 🧰 Инструменты
+
+PlantUML / Mermaid (диаграммы как код) · Draw.io · Visual Studio 2022 · Git / GitHub Actions (CI для смежного проекта) · SQLite · .NET 10 MAUI.
+
+---
+
+*Автор: Светлана Золотухина. Пет-проект для портфолио системного аналитика. Доменная экспертиза: преподавание биологии + 16 лет аудита процессов.*
